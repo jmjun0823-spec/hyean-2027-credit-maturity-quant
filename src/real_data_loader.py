@@ -1,0 +1,197 @@
+from __future__ import annotations
+
+import io
+import time
+import urllib.request
+from typing import Dict, Tuple
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+
+def fetch_fred_series(
+    series_id: str,
+    start_date: str,
+    end_date: str,
+    retries: int = 3,
+    backoff_sec: float = 2.0,
+) -> pd.Series:
+    """FRED 공개 CSV 엔드포인트에서 실제 일별 신용스프레드(OAS) 시계열을 수집합니다."""
+    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw = resp.read().decode("utf-8")
+            df = pd.read_csv(io.StringIO(raw))
+            if df.shape[1] < 2:
+                raise ValueError(f"Unexpected FRED CSV format for {series_id}")
+            date_col, val_col = df.columns[0], df.columns[1]
+            df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
+            df[val_col] = pd.to_numeric(df[val_col], errors="coerce")
+            df = df.dropna(subset=[date_col]).sort_values(date_col)
+            s = df.set_index(date_col)[val_col].loc[start_date:end_date]
+            s.name = series_id
+            return s
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            if attempt < retries:
+                time.sleep(backoff_sec * attempt)
+    print(f"[WARN] FRED series {series_id} unavailable after {retries} attempts: {last_err}")
+    return pd.Series(dtype="float64", name=series_id)
+
+
+def _extract_close_panel(raw: pd.DataFrame, tickers: Dict[str, str]) -> pd.DataFrame:
+    if raw is None or raw.empty:
+        raise RuntimeError("yfinance returned empty data.")
+    if isinstance(raw.columns, pd.MultiIndex):
+        if "Close" not in raw.columns.get_level_values(0):
+            raise RuntimeError("yfinance MultiIndex response missing 'Close' level.")
+        close = raw["Close"].copy()
+    else:
+        col = "Close" if "Close" in raw.columns else raw.columns[0]
+        close = raw[[col]].copy()
+        if len(tickers) == 1:
+            only_key = next(iter(tickers.keys()))
+            close.columns = [only_key]
+    inv_map = {v: k for k, v in tickers.items()}
+    close = close.rename(columns=inv_map)
+    idx = pd.to_datetime(close.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    close.index = idx
+    return close.sort_index()
+
+
+def _safe_pct_change(series: pd.Series, periods: int = 1) -> pd.Series:
+    return series.pct_change(periods=periods).replace([np.inf, -np.inf], np.nan)
+
+
+def fetch_market_panels(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    실제 시장 데이터(yfinance + FRED)를 분리 수집합니다. 합성 데이터는 일절 혼입하지 않습니다.
+    1) market_panel: 2006~2026년 장기 실측 패널 (KOSPI, KOSDAQ, US10Y, USDKRW, VIX)
+    2) credit_panel: 2007~2026년 크레딧 ETF 실측 패널 (HYG, LQD, IEF 기반 초과수익·국면)
+    3) fred_panel: FRED 공개 범위 내 실제 일별 OAS 시계열(HY, IG, BBB) — 관측 구간 그대로 보존
+    """
+    start = config["study"]["start_date"]
+    end = config["study"]["end_date"]
+    tickers = config["tickers"]
+
+    raw = yf.download(
+        list(tickers.values()),
+        start=start,
+        end=end,
+        auto_adjust=True,
+        progress=False,
+        threads=True,
+    )
+    close = _extract_close_panel(raw, tickers)
+    required_core = ["kospi", "kosdaq", "us10y", "usdkrw", "vix"]
+    missing_core = [c for c in required_core if c not in close.columns]
+    if missing_core:
+        raise RuntimeError(f"Missing required market tickers: {missing_core}")
+
+    # 1) 2006~2026 장기 시장 패널
+    market_panel = close[required_core].ffill().dropna(subset=["kospi", "kosdaq"]).copy()
+    market_panel["kospi_ret"] = _safe_pct_change(market_panel["kospi"])
+    market_panel["kosdaq_ret"] = _safe_pct_change(market_panel["kosdaq"])
+    market_panel["usdkrw_ret"] = _safe_pct_change(market_panel["usdkrw"])
+    market_panel["vix_ret"] = _safe_pct_change(market_panel["vix"])
+    market_panel["us10y_chg_bp"] = market_panel["us10y"].diff() * 100.0
+    market_panel["vix_chg"] = market_panel["vix"].diff()
+    market_panel["kospi_ma5w"] = market_panel["kospi"].rolling(25).mean()
+    market_panel["kospi_ma20w"] = market_panel["kospi"].rolling(100).mean()
+    market_panel["kospi_below_ma5w"] = (market_panel["kospi"] < market_panel["kospi_ma5w"]).astype(int)
+    market_panel["kospi_below_ma20w"] = (market_panel["kospi"] < market_panel["kospi_ma20w"]).astype(int)
+    market_panel = market_panel.dropna(subset=["kospi_ret", "kosdaq_ret"]).copy()
+
+    # 2) 2007~2026 크레딧 ETF 장기 실측 패널 (HYG 2007-04 출시 ~ 현재)
+    etf_cols = [c for c in ["hyg", "lqd", "ief"] if c in close.columns]
+    if len(etf_cols) != 3:
+        raise RuntimeError(f"Missing required credit ETF tickers from yfinance: {set(['hyg','lqd','ief']) - set(etf_cols)}")
+
+    base_cols = [
+        "kospi", "kosdaq", "kospi_ret", "kosdaq_ret", "usdkrw_ret",
+        "us10y_chg_bp", "vix_ret", "kospi_ma5w", "kospi_ma20w",
+        "kospi_below_ma5w", "kospi_below_ma20w",
+    ]
+    credit_panel = market_panel[base_cols].join(
+        close[["hyg", "lqd", "ief"]].ffill(),
+        how="inner",
+    )
+    credit_panel = credit_panel.dropna(subset=["hyg", "lqd", "ief"]).copy()
+    credit_panel["hyg_ret"] = _safe_pct_change(credit_panel["hyg"])
+    credit_panel["lqd_ret"] = _safe_pct_change(credit_panel["lqd"])
+    credit_panel["ief_ret"] = _safe_pct_change(credit_panel["ief"])
+    credit_panel["hyg_minus_ief_ret"] = credit_panel["hyg_ret"] - credit_panel["ief_ret"]
+    credit_panel["hyg_minus_lqd_ret"] = credit_panel["hyg_ret"] - credit_panel["lqd_ret"]
+    credit_panel["hyg_ief_ratio"] = credit_panel["hyg"] / credit_panel["ief"]
+
+    win = int(config["study"].get("credit_stress_window", 60))
+    z_thr = float(config["study"].get("credit_stress_z_threshold", 0.75))
+    credit_panel["hyg_ief_60d_pct"] = _safe_pct_change(credit_panel["hyg_ief_ratio"], periods=win) * 100.0
+    mu = credit_panel["hyg_ief_60d_pct"].rolling(252).mean()
+    sd = credit_panel["hyg_ief_60d_pct"].rolling(252).std(ddof=1).replace(0.0, np.nan)
+    credit_panel["credit_stress_z"] = (credit_panel["hyg_ief_60d_pct"] - mu) / sd
+    credit_panel["credit_stress_regime"] = (credit_panel["credit_stress_z"] < -z_thr).astype(int)
+    credit_panel = credit_panel.dropna(subset=["hyg_minus_ief_ret", "hyg_minus_lqd_ret", "credit_stress_z"]).copy()
+
+    # 3) FRED 실제 일별 OAS 패널 (공개 기간 제한 시 실제 관측 구간만 투명 분리)
+    fred_frames = {
+        key: fetch_fred_series(sid, start, end)
+        for key, sid in config["fred_series"].items()
+    }
+    fred_raw = pd.DataFrame(fred_frames).sort_index()
+    if not fred_raw.empty and fred_raw.notna().any().any():
+        fred_panel = market_panel[["kospi_ret", "kosdaq_ret", "usdkrw_ret", "us10y_chg_bp"]].join(
+            fred_raw.ffill(),
+            how="inner",
+        )
+        valid_oas_cols = [c for c in ["hy_oas", "ig_oas", "bbb_oas"] if c in fred_panel.columns]
+        fred_panel = fred_panel.dropna(subset=valid_oas_cols).copy()
+        for c in valid_oas_cols:
+            fred_panel[f"{c}_bp"] = fred_panel[c] * 100.0
+            fred_panel[f"{c}_chg_bp"] = fred_panel[f"{c}_bp"].diff()
+        if "bbb_oas_bp" in fred_panel.columns and "ig_oas_bp" in fred_panel.columns:
+            fred_panel["bbb_ig_gap_bp"] = fred_panel["bbb_oas_bp"] - fred_panel["ig_oas_bp"]
+        fred_panel = fred_panel.dropna(subset=["hy_oas_chg_bp"]).copy()
+    else:
+        fred_panel = pd.DataFrame(
+            columns=["kospi_ret", "kosdaq_ret", "usdkrw_ret", "us10y_chg_bp", "hy_oas_bp", "hy_oas_chg_bp", "bbb_oas_bp", "bbb_oas_chg_bp"]
+        )
+
+    return market_panel, credit_panel, fred_panel
+
+
+def build_official_snapshot_tables(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """글 1~2장의 금융투자협회·한국기업평가 공개 원천 수치를 감사 표로 정리합니다."""
+    snap = config["official_snapshot_2026_12"]
+    mat = snap["maturity_trillion_krw"]
+    maturity_df = pd.DataFrame(
+        [
+            {"period": "2024년 1월 발행(3년물 원인)", "amount_trillion_krw": mat["jan_2024_3y_issuance"], "share_of_2027_low_pct": round(mat["jan_2024_3y_issuance"] / mat["full_year_2027_low"] * 100, 1)},
+            {"period": "2027년 1월 만기", "amount_trillion_krw": mat["jan_2027"], "share_of_2027_low_pct": round(mat["jan_2027"] / mat["full_year_2027_low"] * 100, 1)},
+            {"period": "2027년 1~2월 합산", "amount_trillion_krw": mat["jan_feb_2027"], "share_of_2027_low_pct": round(mat["jan_feb_2027"] / mat["full_year_2027_low"] * 100, 1)},
+            {"period": "2027년 상반기 합산", "amount_trillion_krw": mat["h1_2027"], "share_of_2027_low_pct": mat["h1_share_pct"]},
+            {"period": "2027년 연간 총계(하단)", "amount_trillion_krw": mat["full_year_2027_low"], "share_of_2027_low_pct": 100.0},
+            {"period": "2027년 연간 총계(상단)", "amount_trillion_krw": mat["full_year_2027_high"], "share_of_2027_low_pct": round(mat["full_year_2027_high"] / mat["full_year_2027_low"] * 100, 1)},
+        ]
+    )
+
+    spreads = snap["kr_rating_spreads_bp"]
+    aa_minus = spreads["AA-"]
+    spread_df = pd.DataFrame(
+        [
+            {
+                "rating": rating,
+                "spread_bp": bp,
+                "spread_pct_p": round(bp / 100.0, 2),
+                "gap_vs_aa_minus_bp": bp - aa_minus,
+            }
+            for rating, bp in spreads.items()
+        ]
+    )
+    return maturity_df, spread_df
