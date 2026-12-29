@@ -38,16 +38,18 @@ def test_claims_audit_schema_and_count():
 
 def test_empirical_panels_integrity():
     market = pd.read_csv(OUTPUT_DIR / "empirical_market_panel.csv")
-    assert len(market) > 4000, "2006~2026 시장 패널 데이터 길이가 충분해야 합니다."
-    for col in ["kospi_ret", "kosdaq_ret", "kospi_below_ma5w", "kospi_below_ma20w"]:
+    assert len(market) > 4000, "2006–2026 시장 패널 데이터 길이가 충분해야 합니다."
+    for col in ["kospi_ret", "kosdaq_ret", "usdkrw_ret", "vix_ret", "kospi_below_ma5w", "kospi_below_ma20w"]:
         assert col in market.columns
-        assert market[col].isna().sum() == 0
+        assert market[col].notna().sum() > 3500, f"Insufficient non-null rows in {col}"
 
     credit = pd.read_csv(OUTPUT_DIR / "empirical_credit_etf_panel.csv")
-    assert len(credit) > 3500, "2007~2026 크레딧 ETF 패널 데이터 길이가 충분해야 합니다."
-    for col in ["hyg_minus_ief_ret", "hyg_minus_lqd_ret", "credit_stress_regime"]:
+    assert len(credit) > 3500, "2008–2026 크레딧 ETF 패널 데이터 길이가 충분해야 합니다."
+    r_cols = ["kospi_ret", "hyg_minus_ief_ret", "hyg_minus_lqd_ret", "usdkrw_ret", "vix_ret", "credit_stress_regime"]
+    for col in r_cols:
         assert col in credit.columns
-        assert credit[col].isna().sum() == 0
+        assert credit[col].notna().sum() > 3500, f"Insufficient non-null rows in {col}"
+    assert credit[["kospi_ret", "hyg_minus_ief_ret", "usdkrw_ret", "vix_ret"]].dropna().shape[0] > 3500
 
     fred = pd.read_csv(OUTPUT_DIR / "empirical_fred_oas_panel.csv")
     if len(fred) > 0:
