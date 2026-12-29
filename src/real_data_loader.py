@@ -25,6 +25,7 @@ def _parse_fred_json(raw_text: str, series_id: str, start_date: str, end_date: s
     df["value"] = pd.to_numeric(df["value"], errors="coerce")
     df = df.dropna(subset=["date"]).sort_values("date")
     s = df.set_index("date")["value"].loc[start_date:end_date]
+    s = s[~s.index.duplicated(keep="last")]
     s.name = series_id
     return s
 
@@ -38,6 +39,7 @@ def _parse_fred_csv(raw_text: str, series_id: str, start_date: str, end_date: st
     df[val_col] = pd.to_numeric(df[val_col], errors="coerce")
     df = df.dropna(subset=[date_col]).sort_values(date_col)
     s = df.set_index(date_col)[val_col].loc[start_date:end_date]
+    s = s[~s.index.duplicated(keep="last")]
     s.name = series_id
     return s
 
@@ -118,22 +120,95 @@ def _extract_close_panel(raw: pd.DataFrame, tickers: Dict[str, str]) -> pd.DataF
     if raw is None or raw.empty:
         raise RuntimeError("yfinance returned empty data.")
     if isinstance(raw.columns, pd.MultiIndex):
-        if "Close" not in raw.columns.get_level_values(0):
+        if "Close" in raw.columns.get_level_values(0):
+            close = raw["Close"].copy()
+        elif "Close" in raw.columns.get_level_values(1):
+            close = raw.xs("Close", axis=1, level=1).copy()
+        else:
             raise RuntimeError("yfinance MultiIndex response missing 'Close' level.")
-        close = raw["Close"].copy()
     else:
         col = "Close" if "Close" in raw.columns else raw.columns[0]
         close = raw[[col]].copy()
         if len(tickers) == 1:
             only_key = next(iter(tickers.keys()))
             close.columns = [only_key]
+
     inv_map = {v: k for k, v in tickers.items()}
     close = close.rename(columns=inv_map)
-    idx = pd.to_datetime(close.index)
-    if idx.tz is not None:
+    for c in close.columns:
+        close[c] = pd.to_numeric(close[c], errors="coerce")
+
+    idx = pd.to_datetime(close.index, errors="coerce")
+    if getattr(idx, "tz", None) is not None:
         idx = idx.tz_localize(None)
     close.index = idx
-    return close.sort_index()
+    close = close.loc[close.index.notna()].sort_index()
+    close = close[~close.index.duplicated(keep="last")]
+    return close
+
+
+def _download_close_with_retry(
+    tickers: Dict[str, str],
+    start: str,
+    end: str,
+    retries: int = 3,
+    backoff_sec: float = 2.0,
+) -> pd.DataFrame:
+    """yfinance 일괄 다운로드 후 누락 또는 전량 결측 티커를 개별 재시도합니다."""
+    expected_years = max(1.0, (pd.Timestamp(end) - pd.Timestamp(start)).days / 365.25)
+    min_valid_rows = int(max(50, min(expected_years * 120, 1000)))
+
+    try:
+        raw = yf.download(
+            list(tickers.values()),
+            start=start,
+            end=end,
+            auto_adjust=True,
+            progress=False,
+            threads=False,
+        )
+        close = _extract_close_panel(raw, tickers) if (raw is not None and not raw.empty) else pd.DataFrame()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] Batch yfinance download failed ({exc}); switching to per-ticker retry.")
+        close = pd.DataFrame()
+
+    for key, symbol in tickers.items():
+        if (key in close.columns) and (int(close[key].notna().sum()) >= min_valid_rows):
+            continue
+        for attempt in range(1, retries + 1):
+            print(f"[WARN] Retrying missing/sparse yfinance ticker {symbol} ({attempt}/{retries})...")
+            time.sleep(backoff_sec * attempt)
+            try:
+                sub_raw = yf.download(
+                    symbol,
+                    start=start,
+                    end=end,
+                    auto_adjust=True,
+                    progress=False,
+                    threads=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[WARN] Download error for {symbol}: {exc}")
+                continue
+            if sub_raw is None or sub_raw.empty:
+                continue
+            sub_close = _extract_close_panel(sub_raw, {key: symbol})
+            valid_n = int(sub_close[key].notna().sum()) if key in sub_close.columns else 0
+            if valid_n >= min_valid_rows:
+                if close.empty:
+                    close = sub_close[[key]].copy()
+                else:
+                    close = close.reindex(close.index.union(sub_close.index)).sort_index()
+                    close[key] = sub_close[key]
+                print(f"[INFO] Recovered {symbol}: {valid_n} valid rows.")
+                break
+
+    counts = {k: (int(close[k].notna().sum()) if k in close.columns else 0) for k in tickers}
+    bad = [k for k, cnt in counts.items() if cnt < min_valid_rows]
+    if bad:
+        raise RuntimeError(f"Missing or insufficient yfinance data after retries: {bad} | counts={counts}")
+    print(f"[INFO] yfinance valid row counts: {counts}")
+    return close
 
 
 def _safe_pct_change(series: pd.Series, periods: int = 1) -> pd.Series:
@@ -144,22 +219,14 @@ def fetch_market_panels(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Da
     """
     실제 시장 데이터(yfinance + FRED)를 분리 수집합니다. 합성 데이터는 일절 혼입하지 않습니다.
     1) market_panel: 2006–2026년 장기 실측 패널 (KOSPI, KOSDAQ, US10Y, USDKRW, VIX)
-    2) credit_panel: 2007–2026년 크레딧 ETF 실측 패널 (HYG, LQD, IEF 기반 초과수익·국면)
+    2) credit_panel: 2008–2026년 크레딧 ETF 실측 패널 (HYG, LQD, IEF 기반 초과수익·국면)
     3) fred_panel: FRED 공개 범위 내 실제 일별 OAS 시계열 (HY, IG, BBB)
     """
     start = config["study"]["start_date"]
     end = config["study"]["end_date"]
     tickers = config["tickers"]
 
-    raw = yf.download(
-        list(tickers.values()),
-        start=start,
-        end=end,
-        auto_adjust=True,
-        progress=False,
-        threads=True,
-    )
-    close = _extract_close_panel(raw, tickers)
+    close = _download_close_with_retry(tickers, start, end)
     required_core = ["kospi", "kosdaq", "us10y", "usdkrw", "vix"]
     missing_core = [c for c in required_core if c not in close.columns]
     if missing_core:
@@ -180,7 +247,7 @@ def fetch_market_panels(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Da
 
     etf_cols = [c for c in ["hyg", "lqd", "ief"] if c in close.columns]
     if len(etf_cols) != 3:
-        raise RuntimeError(f"Missing required credit ETF tickers from yfinance: {set(['hyg','lqd','ief']) - set(etf_cols)}")
+        raise RuntimeError(f"Missing required credit ETF tickers from yfinance: {set(['hyg', 'lqd', 'ief']) - set(etf_cols)}")
 
     base_cols = [
         "kospi", "kosdaq", "kospi_ret", "kosdaq_ret", "usdkrw_ret",
@@ -208,6 +275,13 @@ def fetch_market_panels(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Da
     credit_panel["credit_stress_regime"] = (credit_panel["credit_stress_z"] < -z_thr).astype(int)
     credit_panel = credit_panel.dropna(subset=["hyg_minus_ief_ret", "hyg_minus_lqd_ret", "credit_stress_z"]).copy()
 
+    # R 회귀 필수 컬럼 교집합 사전 점검 (전량 NA 상태로 R에 넘어가는 문제 차단)
+    r_req = ["kospi_ret", "hyg_minus_ief_ret", "usdkrw_ret", "vix_ret"]
+    non_na_overlap = int(credit_panel[r_req].dropna().shape[0])
+    if non_na_overlap < 200:
+        col_cnts = {c: int(credit_panel[c].notna().sum()) for c in r_req}
+        raise RuntimeError(f"Insufficient complete cases in credit_panel for R OLS: overlap={non_na_overlap} | counts={col_cnts}")
+
     fred_frames = {
         key: fetch_fred_series(sid, start, end)
         for key, sid in config["fred_series"].items()
@@ -215,7 +289,7 @@ def fetch_market_panels(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Da
     fred_raw = pd.DataFrame(fred_frames).sort_index()
     if not fred_raw.empty and fred_raw.notna().any().any():
         idx = pd.to_datetime(fred_raw.index)
-        if idx.tz is not None:
+        if getattr(idx, "tz", None) is not None:
             idx = idx.tz_localize(None)
         fred_raw.index = idx
         fred_panel = market_panel[["kospi_ret", "kosdaq_ret", "usdkrw_ret", "us10y_chg_bp"]].join(
