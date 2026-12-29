@@ -1,22 +1,30 @@
-# hyean-2027-credit-maturity-quant
+## 최종 검증 결과 요약 (CI Run #7 · 2026-12-29 기준)
 
-2027년 연초 72.3–75조 원대 회사채 만기 도래와 신용스프레드 양극화 이슈를 **80% 실제 시장 데이터**(`yfinance` + FRED, 2006–2026)와 **20% 가상 시나리오 스트레스 테스트**로 분리해 검증하는 Python-R 교차검증 저장소입니다.
+- **파이프라인 실행 시간**: `1m 31s` (`FRED_API_KEY` 공식 API 3종 수신 완료 — `BAMLH0A0HYM2` 784행 · `BAMLC0A0CM` 783행 · `BAMLC0A4CBBB` 784행)
+- **실증 데이터 구간**: 시장 패널 `2006-01-03`–`2026-12-24` (5,470영업일) / 크레딧 ETF `2008-06-19`–`2026-12-24` (4,828영업일) / FRED OAS `2024-01-01`–`2026-12-24` (776영업일)
+- **원칙**: 80% 실제 원천 데이터 점검 + 20% 가상 시나리오 스트레스 테스트 분리, `.shift(1)` 미래참조 차단, 비유의 결과(`p >= 0.05`) 투명 보고
 
-## 주요 산출물 (`outputs/`)
-- `all_credit_claims_audit.csv`: 원문 18대 핵심 명제별 스냅샷·실증·스트레스·수동체크 감사표
-- `backtest_summary.csv`: 5대 전략 실제 데이터 장기 백테스트 요약표 (CAGR, Vol, Sharpe, MDD, Calmar)
-- `empirical_market_panel.csv`: 2006–2026년 실제 시장 패널 (KOSPI, KOSDAQ, US10Y, USD/KRW, VIX, 5주/20주 이평선)
-- `empirical_credit_etf_panel.csv`: 2007–2026년 실제 크레딧 ETF 패널 (`HYG`, `LQD`, `IEF` 기반 초과수익·국면)
-- `empirical_fred_oas_panel.csv`: FRED 공개 기간 내 실제 일별 OAS 시계열 (`HY`, `IG`, `BBB`)
-- `credit_stress_scenarios.csv` / `mc_credit_stress_paths.csv`: 3대 차환 시나리오(ICR 3.0x·1.0x 민감도, CP 전이) 및 2,000경로 방어 초과성과
-- `chart_1`–`chart_5`: 만기 집중도·스프레드 양극화·실증 국면/선행성·스트레스 테스트·백테스트·5주/20주선 이탈 차트 5종
-- `verification_report.md` / `credit_r_summary.txt`: 종합 리포트 및 R 독립 교차검증 요약
+### 핵심 명제 점검 요약 (`all_credit_claims_audit.csv`, C01–C18)
 
-## 실행 방법
-```bash
-pip install -r requirements.txt
-python -m src.pipeline_workflow --output-dir outputs
-Rscript r_analytics/credit_cross_validation.R outputs/empirical_credit_etf_panel.csv outputs/empirical_fred_oas_panel.csv outputs/mc_credit_stress_paths.csv outputs/credit_r_summary.txt
-python -m src.pipeline_workflow --output-dir outputs --r-summary outputs/credit_r_summary.txt
-pytest -v
-```
+| 구분 | 항목 | 핵심 결과 | 상태 |
+| :--- | :--- | :--- | :--- |
+| 공식 스냅샷 (C01–C03, C05–C06) | 만기·등급 스프레드 | 2027년 72.3–75.0조 원(상반기 48.3조 = 72.3조 기준 66.8%, 75.0조 기준 64.4%), AA- vs BBB+ `+337bp`, 역산 국고3년 `3.741%` | `SNAPSHOT_RECORDED` |
+| 실증 · FRED OAS (C10) | 실제 HY·BBB 연동 | HY-KOSPI `r = -0.189` (`p = 1.20e-07`), BBB-KOSDAQ `r = -0.206` (`n = 776`) | `SIGNIFICANT (p<0.05)` |
+| 실증 · 매크로 (C09) | 환율·금리·VIX·ETF | FX `r = -0.239`, US10Y `r = +0.104`, VIX `r = -0.138`, HYG-IEF `r = +0.199` | `SIGNIFICANT (p<0.05)` |
+| 실증 · 국면 수익률 (C07–C08) | 평시 vs 스트레스 | KOSPI `+0.49%` vs `+11.41%` (`p = 0.3772`) / KOSDAQ `-2.15%` vs `+6.68%` (`p = 0.5366`) | `NOT_SIGNIFICANT (p>=0.05)` |
+| 실증 · 이평선·시차 (C11–C12) | 5·20주선 / 선행성 | 20주 이탈 격차 `-4.11%p` (HAC `p = 1.63e-05`, 비중첩 `n = 81` `p = 0.0049`) / `+1D r = +0.119`, `+20D r = -0.0001` (HAC `p = 0.9978`) | 동행 유의 / 20D 비유의 |
+| 스트레스 (C14–C17) | 3대 시나리오 · 2,000경로 | Caution A- `5.97%` (ICR `2.93x`), Stress BBB+ `9.16%` (취약 ICR `0.95x`, CP `+85bp`), 2,000경로 평균 `+1.23%p` (우위 `71.7%`) | `STRESS_MODELED` |
+| 수동 모니터링 (C04, C18) | 공사채·수요예측·재무 | LH 공사채·여신채 중첩, 1월 수요예측 언더/오버, 개별 종목 단기차입금·ICR 필터 (공개 일별 API 부재) | `CONTEXT_MONITORING` |
+
+### 5대 전략 실제 데이터 장기 백테스트 (`Chart 4`, 2008–2026)
+
+| 전략 | CAGR | Sharpe | MDD |
+| :--- | :---: | :---: | :---: |
+| 1. 100% KOSPI Buy & Hold | `+5.82%` | `+0.222` | `-48.46%` |
+| 2. 100% KOSDAQ Buy & Hold | `+0.95%` | `+0.038` | `-57.25%` |
+| 3. Static 50% KOSPI + 50% KOSDAQ | `+3.71%` | `+0.133` | `-51.69%` |
+| 4. Credit-Stress Cash Buffer (KOSPI) | `+6.96%` | `+0.279` | `-44.10%` |
+| 5. Hyean Credit-Defense (KOSPI+FX+Cash) | `+6.10%` | `+0.288` | `-32.95%` |
+
+- `Chart 5B` (FRED 실제 OAS, `2024-01-01`–`2026-12-24`): 2025년 4월 고점 이후 2026년 9–12월 재확대 국면에서 HY OAS가 IG·BBB 대비 훨씬 큰 폭으로 변동하며 등급 간 양극화를 시각적으로 뒷받침합니다.
+- **한계와 가정**: 백테스트에는 거래비용·세금·체결 슬리피지가 제외되어 있으며, 스트레스 테스트는 미래 차환 환경에 대한 가상 가정입니다. 국내 20년 일별 등급별 스프레드 공개 API 부재 및 FRED ICE BofA OAS 3년 롤링 제한(2026년 4월 이후)으로 장기 실증에는 `HYG·LQD·IEF` ETF를 병행했습니다.
