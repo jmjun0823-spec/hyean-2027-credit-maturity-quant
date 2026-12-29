@@ -1,0 +1,89 @@
+study:
+  name: "2027 Corporate Bond Maturity & Credit Spread Quant Verification"
+  start_date: "2006-01-01"
+  end_date: "2026-12-28"
+  trading_days_per_year: 252
+  risk_free_rate_annual: 0.032
+  credit_stress_window: 60
+  credit_stress_z_threshold: 0.75
+
+tickers:
+  kospi: "^KS11"
+  kosdaq: "^KQ11"
+  us10y: "^TNX"
+  usdkrw: "KRW=X"
+  vix: "^VIX"
+  hyg: "HYG"      # iShares iBoxx $ High Yield Corporate Bond ETF (2007-04~)
+  lqd: "LQD"      # iShares iBoxx $ Investment Grade Corporate Bond ETF (2002-07~)
+  ief: "IEF"      # iShares 7-10 Year Treasury Bond ETF
+
+fred_series:
+  hy_oas: "BAMLH0A0HYM2"      # ICE BofA US High Yield OAS (%p)
+  ig_oas: "BAMLC0A0CM"        # ICE BofA US Corporate IG OAS (%p)
+  bbb_oas: "BAMLC0A4CBBB"     # ICE BofA US BBB Corporate OAS (%p)
+
+# 2026년 12월 기준 금융투자협회·한국기업평가 공개 원천 스냅샷 (시뮬레이션 아님)
+official_snapshot_2026_12:
+  maturity_trillion_krw:
+    full_year_2027_low: 72.3
+    full_year_2027_high: 75.0
+    h1_2027: 48.3
+    h1_share_pct: 66.8
+    jan_2027: 11.7
+    jan_feb_2027: 24.0
+    jan_2024_3y_issuance: 13.1
+  kr_3y_rates_pct:
+    ktb_3y_low: 3.40
+    ktb_3y_high: 3.74
+    aa_minus_3y_early_dec: 4.405
+    aa_minus_spread_bp_early_dec: 66.4
+    aa_minus_box_low_bp: 60.0
+    aa_minus_box_high_bp: 70.0
+    kofia_alert_low_bp: 70.0
+    kofia_alert_high_bp: 75.0
+  kr_rating_spreads_bp:
+    AAA: 45
+    AA-: 65
+    A+: 101
+    A-: 179
+    BBB+: 402
+    BBB-: 646
+
+# 20% 가상 시나리오 스트레스 테스트 가정 (명목상 모델 파라미터)
+stress_test:
+  seed: 20261228
+  n_paths: 2000
+  horizon_days: 20
+  base_ktb_3y_pct: 3.65
+  old_coupon_a_minus_pct: 3.80
+  old_coupon_bbb_plus_pct: 5.80
+  start_icr_a_minus: 4.60
+  start_icr_bbb_mid: 2.20
+  start_icr_bbb_fragile: 1.50
+  icr_warning_threshold: 3.0
+  icr_distress_threshold: 1.0
+  scenarios:
+    Base:
+      aa_minus_spread_shock_bp: 0.0     # AA- 65bp (60~70bp 박스권 유지)
+      a_minus_spread_shock_bp: 5.0
+      bbb_spread_shock_bp: 10.0
+      us10y_shock_bp: 0.0
+      cp_spillover_bp: 5.0
+      equity_shock_pct: -0.5
+      fx_shock_pct: 0.2
+    Caution:
+      aa_minus_spread_shock_bp: 10.0    # AA- 75bp (70~75bp 경보선 도달)
+      a_minus_spread_shock_bp: 40.0     # A급 이하 +30~50bp 확대 -> A- 5.97% (5.5~6.0%대 진입)
+      bbb_spread_shock_bp: 60.0
+      us10y_shock_bp: 20.0
+      cp_spillover_bp: 25.0
+      equity_shock_pct: -4.2
+      fx_shock_pct: 2.1
+    Stress:
+      aa_minus_spread_shock_bp: 25.0    # AA- 90bp 돌파
+      a_minus_spread_shock_bp: 75.0
+      bbb_spread_shock_bp: 120.0        # BBB급 +100bp 이상 급등
+      us10y_shock_bp: 45.0
+      cp_spillover_bp: 85.0             # CP·전자단기사채 단기자금시장 전이
+      equity_shock_pct: -9.5
+      fx_shock_pct: 4.8
